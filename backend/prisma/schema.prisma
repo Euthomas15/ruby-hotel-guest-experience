@@ -35,6 +35,8 @@ enum BookingStatus {
   pending_payment
   confirmed
   cancelled
+  expired
+  payment_resolution_required
 }
 
 enum PaymentStatus {
@@ -80,6 +82,8 @@ model Booking {
   expiresAt DateTime?
   @@index([roomId, status, checkIn, checkOut])
   @@index([status, expiresAt])
+  confirmationEmailSentAt DateTime?
+  confirmationEmailStatus  String @default("pending")
 
 }
 

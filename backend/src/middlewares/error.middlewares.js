@@ -7,7 +7,7 @@ const errorMiddleware = (error, req, res, next) => {
         success: false,
         message:
             statusCode === 500
-                ? "Internal server error"
+                ? "Something went wrong. Please try again later."
                 : error.message,
     });
 };

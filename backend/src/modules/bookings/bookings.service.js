@@ -199,7 +199,9 @@ export const lookupBooking = async ({
     });
 
     if (!booking) {
-        throw new Error("Booking not found. Please check your booking reference and email.");
+        const error = new Error("Booking not found. Please check your booking reference and email.");
+        error.statusCode = 404;
+        throw error;
     }
 
     const guestAccessToken = jwt.sign(

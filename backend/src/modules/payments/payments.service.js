@@ -1,4 +1,5 @@
 import prisma from "../../config/prisma.js";
+import {sendBookingConfirmationEmail } from "../bookings/booking.email.js";
 import { randomUUID } from "crypto";
 
 export const initializePayment = async (bookingId) => {
@@ -129,10 +130,247 @@ export const initializePayment = async (bookingId) => {
 };
     
 
+const sendConfirmationIfNeeded = async (payment) => {
+    try {
+        // Get the latest booking and its room details.
+        const booking = await prisma.booking.findUnique({
+            where: { id: payment.bookingId },
+            include: { room: true },
+        });
 
+        // Never email an unconfirmed booking.
+        if (!booking || booking.status !== "confirmed") {
+            return;
+        }
+
+        // Prevent sending an email that was already delivered.
+        if (booking.confirmationEmailSentAt) {
+            return;
+        }
+
+        // Atomically claim the email notification.
+        const claim = await prisma.booking.updateMany({
+            where: {
+                id: booking.id,
+                status: "confirmed",
+                confirmationEmailSentAt: null,
+                confirmationEmailStatus: {
+                    in: ["pending", "failed"],
+                },
+            },
+            data: {
+                confirmationEmailStatus: "sending",
+            },
+        });
+
+        // Another request may already be processing this email.
+        if (claim.count === 0) {
+            return;
+        }
+
+        try {
+            await sendBookingConfirmationEmail({
+                booking,
+                payment,
+            });
+
+            // Record successful delivery.
+            await prisma.booking.update({
+                where: { id: booking.id },
+                data: {
+                    confirmationEmailSentAt: new Date(),
+                    confirmationEmailStatus: "sent",
+                },
+            });
+
+            console.log(
+                `Booking confirmation email sent: ${booking.bookingReference}`
+            );
+
+        } catch (emailError) {
+            // Allow another verification request to retry.
+            await prisma.booking.update({
+                where: { id: booking.id },
+                data: {
+                    confirmationEmailStatus: "failed",
+                },
+            });
+
+            console.error("Booking confirmation email failed:", emailError);
+        }
+
+    } catch (error) {
+        // Email notification errors must not invalidate payment.
+        console.error("Email notification processing failed:", error);
+    }
+};
+
+
+const reconcileSuccessfulPayment = async (paymentId) => {
+    return await prisma.$transaction(
+        async (tx) => {
+            // Get the latest payment, booking, and room information.
+            const payment = await tx.payment.findUnique({
+                where: { id: paymentId },
+                include: {
+                    booking: {
+                        include: {
+                            room: true,
+                        },
+                    },
+                },
+            });
+
+            if (!payment) {
+                throw new Error("Payment record not found");
+            }
+
+            const booking = payment.booking;
+
+            // A cancelled booking must never be automatically reopened.
+            if (booking.status === "cancelled") {
+                const updatedBooking = await tx.booking.update({
+                    where: { id: booking.id },
+                    data: {
+                        status: "payment_resolution_required",
+                    },
+                    include: { room: true },
+                });
+
+                return {
+                    payment,
+                    booking: updatedBooking,
+                    confirmed: false,
+                };
+            }
+
+            // Already confirmed? Nothing else needs to be changed.
+            if (booking.status === "confirmed") {
+                return {
+                    payment,
+                    booking,
+                    confirmed: true,
+                };
+            }
+
+            // Only these booking states are eligible for automatic reconciliation.
+            if (
+                !["pending_payment", "expired"].includes(booking.status)
+            ) {
+                return {
+                    payment,
+                    booking,
+                    confirmed: false,
+                };
+            }
+
+            const room = booking.room;
+
+            // Check whether the room is still active.
+            if (!room || !room.isActive) {
+                const updatedBooking = await tx.booking.update({
+                    where: { id: booking.id },
+                    data: {
+                        status: "payment_resolution_required",
+                    },
+                    include: { room: true },
+                });
+
+                return {
+                    payment,
+                    booking: updatedBooking,
+                    confirmed: false,
+                };
+            }
+
+            // Check whether another booking has taken the available inventory.
+            const overlappingBookings = await tx.booking.count({
+                where: {
+                    roomId: booking.roomId,
+
+                    // Exclude the booking whose payment is being reconciled.
+                    id: {
+                        not: booking.id,
+                    },
+
+                    OR: [
+                        { status: "confirmed" },
+                        {
+                            status: "pending_payment",
+                            expiresAt: {
+                                gt: new Date(),
+                            },
+                        },
+                    ],
+
+                    checkIn: {
+                        lt: booking.checkOut,
+                    },
+                    checkOut: {
+                        gt: booking.checkIn,
+                    },
+                },
+            });
+
+            // If all room units are occupied, manual resolution is required.
+            if (overlappingBookings >= room.totalUnits) {
+                const updatedBooking = await tx.booking.update({
+                    where: { id: booking.id },
+                    data: {
+                        status: "payment_resolution_required",
+                    },
+                    include: { room: true },
+                });
+
+                return {
+                    payment,
+                    booking: updatedBooking,
+                    confirmed: false,
+                };
+            }
+
+            // Payment succeeded and inventory is still available.
+            const updatedBooking = await tx.booking.update({
+                where: { id: booking.id },
+                data: {
+                    status: "confirmed",
+                },
+                include: { room: true },
+            });
+
+            return {
+                payment,
+                booking: updatedBooking,
+                confirmed: true,
+            };
+        },
+        {
+            isolationLevel: "Serializable",
+        }
+    );
+};
+
+
+const reconcileWithRetry = async (paymentId, retries = 3) => {
+    for (let attempt = 1; attempt <= retries; attempt++) {
+        try {
+            return await reconcileSuccessfulPayment(paymentId);
+        } catch (error) {
+            if (error.code === "P2034" && attempt < retries) {
+                console.log(
+                    `Booking reconciliation conflict. Retrying attempt ${attempt + 1}...`
+                );
+
+                continue;
+            }
+
+            throw error;
+        }
+    }
+};
 
 export const verifyPayment = async (providerReference) => {
-    // Find the payment in our database
+    // Find the payment record and its booking.
     const payment = await prisma.payment.findUnique({
         where: {
             providerReference,
@@ -146,16 +384,25 @@ export const verifyPayment = async (providerReference) => {
         throw new Error("Payment record not found");
     }
 
-    // Prevent unnecessary reprocessing
+    // If already verified, still attempt booking reconciliation.
+    // This allows a previously unresolved booking to be checked again.
     if (payment.status === "verified") {
+        const reconciled = await reconcileWithRetry(payment.id);
+
+        if (reconciled.confirmed) {
+            await sendConfirmationIfNeeded(reconciled.payment);
+        }
+
         return {
-            payment,
-            booking: payment.booking,
-            message: "Payment has already been verified",
+            payment: reconciled.payment,
+            booking: reconciled.booking,
+            message: reconciled.confirmed
+                ? "Payment has already been verified and booking is confirmed"
+                : "Payment has already been verified, but the booking requires manual resolution",
         };
     }
 
-    // Verify transaction with Paystack
+    // Verify the transaction directly with Paystack.
     const response = await fetch(
         `https://api.paystack.co/transaction/verify/${providerReference}`,
         {
@@ -175,22 +422,22 @@ export const verifyPayment = async (providerReference) => {
 
     const transaction = result.data;
 
-    // Check transaction reference
+    // Validate the transaction reference.
     if (transaction.reference !== providerReference) {
         throw new Error("Payment reference mismatch");
     }
 
-    // Check payment amount
+    // Validate the amount.
     if (transaction.amount !== payment.amount) {
         throw new Error("Payment amount mismatch");
     }
 
-    // Check currency
+    // Validate the currency.
     if (transaction.currency !== payment.currency) {
         throw new Error("Payment currency mismatch");
     }
 
-    // Check transaction status
+    // Check whether Paystack actually received successful payment.
     if (transaction.status !== "success") {
         await prisma.payment.update({
             where: {
@@ -211,78 +458,36 @@ export const verifyPayment = async (providerReference) => {
         };
     }
 
-    // Update payment and booking together
-    const updatedRecords = await prisma.$transaction(
-    async (tx) => {
-        // Get the latest payment and booking information.
-        const currentPayment = await tx.payment.findUnique({
-            where: { id: payment.id },
-            include: { booking: true },
-        });
+    // Record the successful payment first.
+    // Booking expiry must not cause us to lose a successful payment.
+    const verifiedPayment = await prisma.payment.update({
+        where: {
+            id: payment.id,
+        },
+        data: {
+            status: "verified",
+            paidAt: transaction.paid_at
+                ? new Date(transaction.paid_at)
+                : new Date(),
+        },
+    });
 
-        if (!currentPayment) {
-            throw new Error("Payment record not found");
-        }
+    // Reconcile the booking against the latest room availability.
+    const reconciled = await reconcileWithRetry(
+        verifiedPayment.id
+    );
 
-        // Avoid processing an already verified payment again.
-        if (currentPayment.status === "verified") {
-            return {
-                payment: currentPayment,
-                booking: currentPayment.booking,
-            };
-        }
-
-        // Record the successful Paystack payment.
-        await tx.payment.update({
-            where: { id: payment.id },
-            data: {
-                status: "verified",
-                paidAt: transaction.paid_at
-                    ? new Date(transaction.paid_at)
-                    : new Date(),
-            },
-        });
-
-        // Confirm only if the booking is still pending and has not expired.
-        await tx.booking.updateMany({
-            where: {
-                id: payment.bookingId,
-                status: "pending_payment",
-                expiresAt: {
-                    gt: new Date(),
-                },
-            },
-            data: {
-                status: "confirmed",
-            },
-        });
-
-        // Retrieve the final records.
-        const updatedPayment = await tx.payment.findUnique({
-            where: { id: payment.id },
-        });
-
-        const updatedBooking = await tx.booking.findUnique({
-            where: { id: payment.bookingId },
-        });
-
-        return {
-            payment: updatedPayment,
-            booking: updatedBooking,
-        };
-    },
-    {
-        isolationLevel: "Serializable",
+    // Send the email only when the booking is confirmed.
+    if (reconciled.confirmed) {
+        await sendConfirmationIfNeeded(reconciled.payment);
     }
-);
 
-const bookingConfirmed =
-    updatedRecords.booking.status === "confirmed";
+    return {
+        payment: reconciled.payment,
+        booking: reconciled.booking,
+        message: reconciled.confirmed
+            ? "Payment verified and booking confirmed successfully"
+            : "Payment was successful, but the booking requires manual resolution",
+    };
+};
 
-return {
-    ...updatedRecords,
-    message: bookingConfirmed
-        ? "Payment verified and booking confirmed successfully"
-        : "Payment was successful, but the booking has expired or been cancelled. Manual resolution is required.",
-};
-};
